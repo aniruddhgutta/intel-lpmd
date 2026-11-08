@@ -4,15 +4,19 @@
 Intel Energy Optimizer (LPMD) configuration for Arrow Lake-H
 (family 6, model 0xC5 / 197).
 
-  Performance (PerformanceDef=-1) -> LPMD_OFF  -> all CPUs active
-  Balanced    (BalancedDef= 0)    -> LPMD_AUTO -> E+L cores only (P-cores parked)
-  Powersaver  (PowersaverDef= 1)  -> LPMD_ON   -> L-cores only
+Performance (PerformanceDef=-1) -> LPMD_OFF  -> all CPUs active
+Balanced    (BalancedDef= 0)    -> LPMD_AUTO -> WLT-based CPU selection
+Powersaver  (PowersaverDef= 0)  -> LPMD_AUTO -> WLT-based CPU selection
 
-Design: P-cores are NEVER used in Balanced mode. All WLT states use
-ActiveLcores=ALL + ActiveEcores=ALL (topology-portable, not hardcoded
-CPU numbers). EPP/EPB vary per WLT state to spread the power-performance
-tradeoff across E+L cores. If the user wants P-cores, they select
-Performance mode or disable LPMD.
+Design: In AUTO mode, CPU activation depends on the WLT state:
+  WLT 0 (Idle):    1 E-core + all L-cores
+  WLT 1 (Light):   4 E-cores + all L-cores
+  WLT 2 (Sustain): all CPUs, including P-cores
+  WLT 3 (Bursty):  all CPUs, including P-cores
+
+Performance mode never disables CPUs. Balanced and Power saver modes
+use the same WLT-based core selection. Cgroup v2 isolate is used so
+CPU activation can be monitored easily through tools such as btop.
 -->
 
 <Configuration>
@@ -61,7 +65,7 @@ Performance mode or disable LPMD.
 		 1: force on. (Always stay in Low Power Mode)
 		 0: auto. (opportunistic Low Power Mode enter/exit)
 	-->
-	<PowersaverDef>1</PowersaverDef>
+	<PowersaverDef>0</PowersaverDef>
 
 	<!--
 		Use HFI LPM hints
@@ -78,11 +82,17 @@ Performance mode or disable LPMD.
 	<WLTHintEnable>1</WLTHintEnable>
 
 	<!--
+		Use WLT Notification delay in milliseconds
+		-1 : default (100 ms)
+	-->
+	<WLTHintNotificationDelay>1024</WLTHintNotificationDelay>
+
+	<!--
 		Use WLT hint Poll enable
 		0 : No
 		1 : Yes
 	-->
-	<WLTHintPollEnable>1</WLTHintPollEnable>
+	<WLTHintPollEnable>0</WLTHintPollEnable>
 
 	<!--
 		Use HFI SUV hints
@@ -110,25 +120,45 @@ Performance mode or disable LPMD.
 		Global utilization thresholds (0-100). Used by the legacy
 		UTIL_POWER fallback path when no per-state <States> config
 		exists. Since this config defines <States>, these globals
-		are not consumed — but kept for documentation and in case
-		the <States> block is removed.
+		are not consumed by the per-state WLT configuration — but
+		kept for documentation and in case the <States> block is removed.
 
 		util_entry_threshold: max system-wide load (%) to enter LPM.
 		util_exit_threshold: max busiest-CPU load (%) to stay in LPM
 		  (despite the name, it gates entry matching, not exit).
-		Clearing both disables the util monitor entirely.
 
-		Disabled here: in AUTO mode, all states resolve to E+L cores
-		(P-cores always parked), so load-based exit is unnecessary —
-		the CPU mask never changes, only EPP/EPB varies by WLT state.
-
-		<util_entry_threshold>10</util_entry_threshold>
-		<util_exit_threshold>95</util_exit_threshold>
+		The values are retained from the updated configuration:
 	-->
+	<util_entry_threshold>10</util_entry_threshold>
+	<util_exit_threshold>95</util_exit_threshold>
+
+	<!--
+		Entry delay. Minimum delay in non Low Power mode to
+		enter LPM mode.
+	-->
+	<EntryDelayMS>0</EntryDelayMS>
+
+	<!--
+		Exit delay. Minimum delay in Low Power mode to
+		exit LPM mode.
+	-->
+	<ExitDelayMS>0</ExitDelayMS>
+
+	<!--
+		Lowest hysteresis average in-LP-mode time in msec to enter LP mode
+		0: to disable hysteresis support
+	-->
+	<EntryHystMS>0</EntryHystMS>
+
+	<!--
+		Lowest hysteresis average out-of-LP-mode time in msec to exit LP mode
+		0: to disable hysteresis support
+	-->
+	<ExitHystMS>0</ExitHystMS>
 
 	<!--
 		EntryDelayMS / ExitDelayMS / EntryHystMS / ExitHystMS are
-		currently parsed but have no runtime effect. Omitted here.
+		currently parsed but have no runtime effect.
 	-->
 
 	<!--
@@ -139,7 +169,7 @@ Performance mode or disable LPMD.
 		Arrow Lake-H supports Turbo Boost Max Technology 3.0, but ITMT
 		is effectively a no-op here for two reasons:
 		1. lpmd parks P-cores via cgroup isolation — ITMT tells the
-		   scheduler to *prefer* P-cores, the opposite of what LPM does.
+		   scheduler to prefer P-cores, the opposite of what LPM does.
 		2. On kernel 6.14+, the toggle moved from sysctl to debugfs and
 		   is only created when a driver (intel_pstate / HFI) registers
 		   ITMT priorities. On kernel 6.17 with Arrow Lake-H, the toggle
@@ -147,6 +177,13 @@ Performance mode or disable LPMD.
 		Kept at 0 for consistency with upstream configs (F6_M170/189/204).
 	-->
 	<IgnoreITMT>0</IgnoreITMT>
+
+	<!--
+		Intel Pstate Mode
+		0: active
+		1: passive
+	-->
+	<IntelPstateMode>0</IntelPstateMode>
 
 	<!--
 		SoC Power Slider (BalancedSliderAC/DC, SliderOffsetAC/DC): omitted.
@@ -159,86 +196,89 @@ Performance mode or disable LPMD.
 	<!--
 		WorkLoad Type hint states for Arrow Lake-H.
 
-		P-cores are NEVER activated in Balanced/AUTO mode. All states
-		use ActiveLcores=ALL + ActiveEcores=ALL (resolved at runtime to
-		the actual E+L CPU set) so the mask is topology-portable and
-		not hardcoded to specific CPU numbers.
+		CPU activation in AUTO mode is determined by the WLT state:
 
-		EPP/EPB are differentiated per WLT state so E-cores and L-cores
-		operate on a power-performance spectrum under Speed Shift /
-		Thread Director control:
+		  UTIL_BACKGROUND (WLT 0):
+		    ActiveLcores=ALL + ActiveEcores=1
+		    One E-core remains available alongside all L-cores.
+		    This helps LPMD detect system load without forcing the
+		    L-cores to handle all light background activity alone.
+		    EPP=255, EPB=15.
 
-		  UTIL_IDLE (WLT 0+1): EPP=192 "balance_power", EPB=8
-		    Idle or unclassified workload. Power-biased but E-cores
-		    can still respond to light interactive tasks.
+		  UTIL_LIGHT (WLT 1):
+		    ActiveLcores=ALL + ActiveEcores=4
+		    Four E-cores remain available alongside all L-cores.
+		    Arrow Lake E-cores are arranged in groups of four, so
+		    this is intended to use one E-core cluster while leaving
+		    the other cluster inactive. Actual cluster selection
+		    should be verified through testing.
+		    EPP=192, EPB=6.
 
-		  UTIL_IDLE_SUSTAIN (WLT 2): EPP=64, EPB=4
-		    Sustained compute. Lets E-cores boost for real work while
-		    P-cores stay parked.
+		  UTIL_IDLE_SUSTAIN (WLT 2):
+		    ActiveCPUs=* enables all CPUs, including P-cores.
+		    EPP=64, EPB=4.
 
-		  UTIL_IDLE_BURSTY (WLT 3): EPP=128 "balance_performance", EPB=6
-		    Bursty spikes. Moderate — E-cores absorb bursts without
-		    sustaining high power draw.
+		  UTIL_IDLE_BURSTY (WLT 3):
+		    ActiveCPUs=* enables all CPUs, including P-cores.
+		    EPP=128, EPB=6.
 
-		WLTTypeMask=3 on UTIL_IDLE merges WLT=0 (WLT_IDLE / deep idle)
-		and WLT=1 (WLT_BATTERY_LIFE / light usage) into one state.
+		Performance mode uses PerformanceDef=-1, so LPMD does not
+		enter Low Power Mode or disable CPUs in that profile.
 
-		WARNING: Do NOT split WLT 0 and 1 into separate states with
-		different EPP/EPB values. The hardware oscillates 
-		rapidly between WLT=0 and WLT=1 (~2x/sec observed in logs), and
-		since the EPP/EPB values would genuinely differ between the
-		two states, a value-change guard (like cgroup's "skip if
-		cpumask unchanged") cannot suppress the sysfs writes — each
-		transition would produce ~cpu-cores-count x 2 real writes 
-		(ex. 16 CPUs x EPP+EPB = ~32 sysfs writes). The power cost 
-		of that I/O churn outweighs any benefit from a more aggressive 
-		EPP during brief WLT=0 moments. If deep idle power savings 
-		are needed, Power Saver mode (L-cores only, EPP=255) already 
-		provides that.
+		WLT 0 and WLT 1 are intentionally separate states because
+		they use different E-core counts and EPP/EPB values.
+		WLTHintNotificationDelay is set to 1024 ms above.
 
-		Note on invalid/unexpected WLT values: some platform configs
-		(e.g. F6_M189) use a wildcard state with no WLTType to
-		catch all unmatched WLT values including invalid ones. Here,
-		WLTTypeMask=3 provides targeted handling — WLT 0 and 1 are
-		explicitly matched to UTIL_IDLE, while invalid or out-of-
-		range values (e.g. WLT_INVALID=4 from sysfs read failures)
-		match no state and the daemon holds its current state
-		unchanged (STATE_NONE in choose_next_state).
+		Note on invalid/unexpected WLT values: no wildcard state is
+		defined to catch unmatched values. WLT 0, 1, 2 and 3 are
+		explicitly matched to their respective states. Invalid or
+		out-of-range values (e.g. WLT_INVALID=4 from sysfs read
+		failures) match no state and the daemon holds its current
+		state unchanged (STATE_NONE in choose_next_state).
 	-->
 	<States>
 		<CPUFamily> 6 </CPUFamily>
 		<CPUModel> 197 </CPUModel>
 		<CPUConfig> * </CPUConfig>
+
+		<State>
+			<ID> 0 </ID>
+			<Name> UTIL_BACKGROUND </Name>
+			<WLTType>0</WLTType>
+			<EPP>255</EPP>
+			<EPB>15</EPB>
+			<IRQMigrate>1</IRQMigrate>
+			<ActiveLcores>ALL</ActiveLcores>
+			<ActiveEcores>1</ActiveEcores>
+		</State>
+
 		<State>
 			<ID> 1 </ID>
-			<Name> UTIL_IDLE </Name>
-			<WLTTypeMask> 3 </WLTTypeMask>
-			<ActiveLcores>ALL</ActiveLcores>
-			<ActiveEcores>ALL</ActiveEcores>
-			<IRQMigrate>1</IRQMigrate>
+			<Name> UTIL_LIGHT </Name>
+			<WLTType>1</WLTType>
 			<EPP>192</EPP>
-			<EPB>8</EPB>
-		</State>
-		<State>
-			<ID> 2 </ID>
-			<Name> UTIL_IDLE_SUSTAIN </Name>
-			<WLTType> 2 </WLTType>
-			<ActiveLcores>ALL</ActiveLcores>
-			<ActiveEcores>ALL</ActiveEcores>
+			<EPB>6</EPB>
 			<IRQMigrate>1</IRQMigrate>
-			<EPP>64</EPP>
-			<EPB>4</EPB>
+			<ActiveLcores>ALL</ActiveLcores>
+			<ActiveEcores>4</ActiveEcores>
 		</State>
+
 		<State>
 			<ID> 3 </ID>
+			<Name> UTIL_IDLE_SUSTAIN </Name>
+			<WLTType> 2 </WLTType>
+			<EPP> 64 </EPP>
+			<EPB> 4 </EPB>
+			<ActiveCPUs> * </ActiveCPUs>
+		</State>
+
+		<State>
+			<ID> 4 </ID>
 			<Name> UTIL_IDLE_BURSTY </Name>
 			<WLTType> 3 </WLTType>
-			<ActiveLcores>ALL</ActiveLcores>
-			<ActiveEcores>ALL</ActiveEcores>
-			<IRQMigrate>1</IRQMigrate>
-			<EPP>128</EPP>
-			<EPB>6</EPB>
+			<EPP> 128 </EPP>
+			<EPB> 6 </EPB>
+			<ActiveCPUs> * </ActiveCPUs>
 		</State>
 	</States>
-
 </Configuration>
